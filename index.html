@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>魂斗罗网页版 - 威力加强版</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #1a1a1a;
+            color: white;
+            font-family: 'Arial', sans-serif;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+        #gameContainer {
+            position: relative;
+            box-shadow: 0 0 30px rgba(0,0,0,0.8);
+            border: 4px solid #444;
+        }
+        canvas {
+            background-color: #6495ED; /* 矢车菊蓝 */
+            display: block;
+        }
+        #ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            font-size: 20px;
+            font-weight: bold;
+            text-transform: uppercase;
+            text-shadow: 2px 2px 0 #000;
+            pointer-events: none;
+            z-index: 10;
+        }
+        #bossHealthContainer {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 400px;
+            height: 20px;
+            background: #333;
+            border: 2px solid white;
+            display: none; /* Boss出现时显示 */
+        }
+        #bossHealthBar {
+            width: 100%;
+            height: 100%;
+            background-color: red;
+            transition: width 0.1s;
+        }
+        .overlay-screen {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.7);
+            display: none;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            text-align: center;
+        }
+        button {
+            margin-top: 20px;
+            padding: 15px 30px;
+            font-size: 20px;
+            cursor: pointer;
+            background: #ff0000;
+            color: #fff;
+            border: 2px solid #fff;
+            font-weight: bold;
+            box-shadow: 4px 4px 0 #800000;
+        }
+        button:active {
+            transform: translate(2px, 2px);
+            box-shadow: 2px 2px 0 #800000;
+        }
+        h1 { margin: 0; font-size: 50px; text-shadow: 4px 4px 0 #000; }
+        p { font-size: 24px; color: #ffeb3b; text-shadow: 1px 1px 0 #000; }
+    </style>
+</head>
+<body>
+
+<div id="gameContainer">
+    <div id="ui">
+        SCORE: <span id="score">0</span><br>
+        LIVES: <span id="lives">3</span>
+    </div>
+    
+    <div id="bossHealthContainer">
+        <div id="bossHealthBar"></div>
+    </div>
+
+    <canvas id="gameCanvas" width="800" height="450"></canvas>
+    
+    <!-- 游戏结束/胜利 覆盖层 -->
+    <div id="endScreen" class="overlay-screen">
+        <h1 id="endTitle" style="color: red;">GAME OVER</h1>
+        <p id="endSubtitle">Mission Failed</p>
+        <button onclick="resetGame()">TRY AGAIN</button>
+    </div>
+</div>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const scoreEl = document.getElementById('score');
+    const livesEl = document.getElementById('lives');
+    const endScreen = document.getElementById('endScreen');
+    const endTitle = document.getElementById('endTitle');
+    const endSubtitle = document.getElementById('endSubtitle');
+    const bossHealthContainer = document.getElementById('bossHealthContainer');
+    const bossHealthBar = document.getElementById('bossHealthBar');
+
+    // --- 游戏配置 ---
+    const CONFIG = {
+        gravity: 0.6,
+        levelLength: 4000,
+        colors: {
+            sky: '#6495ED',
+            ground: '#553311',
+            grass: '#228B22'
+        }
+    };
+
+    // --- 游戏状态 ---
+    let gameRunning = true;
+    let score = 0;
+    let cameraX = 0;
+    let frameCount = 0;
+    let bossActive = false;
+    let gameWon = false;
+
+    // --- 输入 ---
+    const keys = { left: false, right: false, up: false, shoot: false, down: false };
+
+    // --- 实体类 ---
+
+    class Player {
+        constructor() {
+            this.w = 30;
+            this.h = 50;
+            this.x = 100;
+            this.y = 200;
+            this.vx = 0;
+            this.vy = 0;
+            this.speed = 5;
+            this.jumpPower = -12;
+            this.grounded = false;
+            this.facingRight = true;
+            this.lives = 3;
+            this.invincible = false;
+            this.shootTimer = 0;
+            this.weapon = 'NORMAL'; // 'NORMAL' 或 'SPREAD'
+        }
+
+        update() {
+            // 左右移动
+            if (keys.left) {
+                this.vx = -this.speed;
+                this.facingRight = false;
+            } else if (keys.right) {
+                this.vx = this.speed;
+                this.facingRight = true;
+            } else {
+                this.vx = 0;
+            }
+            this.x += this.vx;
+
+            // 限制移动范围 (不能走出镜头左边，也不能走出Boss战右边)
+            if (this.x < cameraX) this.x = cameraX;
+            if (bossActive && this.x > cameraX + canvas.width - this.w) this.x = cameraX + canvas.width - this.w;
+
+            // 射击逻辑 (S弹拓展)
+            if (this.shootTimer > 0) this.shootTimer--;
+            if (keys.shoot && this.shootTimer === 0) {
+                this.fireWeapon();
+            }
+
+            // 物理引擎
+            this.vy += CONFIG.gravity;
+            this.y += this.vy;
+
+            // 平台碰撞
+            this.grounded = false;
+            for (let p of platforms) {
+                // 简单的单向平台逻辑 (只检测脚底)
+                if (this.x + this.w > p.x && this.x < p.x + p.w &&
+                    this.y + this.h >= p.y && this.y + this.h <= p.y + p.h + this.vy + 2 &&
+                    this.vy >= 0) {
+                        
+                        // 按下+跳跃 可以下跳台阶 (经典魂斗罗操作)
+                        if (!keys.down) {
+                            this.y = p.y - this.h;
+                            this.vy = 0;
+                            this.grounded = true;
+                        }
+                }
+            }
+
+            // 掉落死亡
+            if (this.y > canvas.height + 100) this.die();
+
+            // 吃到道具
+            items = items.filter(item => {
+                if (checkRectCollide(this, item)) {
+                    if (item.type === 'S') {
+                        this.weapon = 'SPREAD';
+                        score += 500;
+                        createFloatingText("WEAPON S", this.x, this.y);
+                    }
+                    return false; // 移除道具
+                }
+                return true;
+            });
+        }
+
+        fireWeapon() {
+            const originX = this.x + (this.facingRight ? this.w : 0);
+            const originY = this.y + 15;
+            const baseDir = this.facingRight ? 1 : -1;
+
+            if (this.weapon === 'NORMAL') {
+                bullets.push(new Bullet(originX, originY, baseDir * 12, 0));
+                this.shootTimer = 10;
+            } else if (this.weapon === 'SPREAD') {
+                // 散弹枪：发射5发子弹，角度扇形扩散
+                let angles = [-0.4, -0.2, 0, 0.2, 0.4]; // 弧度
+                angles.forEach(angle => {
+                    let speed = 12;
+                    let vx = Math.cos(angle) * speed * baseDir;
+                    let vy = Math.sin(angle) * speed;
+                    bullets.push(new Bullet(originX, originY, vx, vy, 'red'));
+                });
+                this.shootTimer = 15; // 射速稍慢
+            }
+        }
+
+        jump() {
+            if (this.grounded) {
+                this.vy = this.jumpPower;
+                this.grounded = false;
+            }
+        }
+
+        die() {
+            if (this.invincible || gameWon) return;
+            this.lives--;
+            livesEl.innerText = this.lives;
+            this.weapon = 'NORMAL'; // 死亡掉落武器
+            
+            createExplosion(this.x, this.y, 'white', 20);
+
+            if (this.lives <= 0) {
+                triggerGameOver(false);
+            } else {
+                // 重生逻辑
+                this.x = cameraX + 50;
+                this.y = 0;
+                this.vy = 0;
+                this.invincible = true;
+                setTimeout(() => this.invincible = false, 3000);
+            }
+        }
+
+        draw() {
+            if (this.invincible && Math.floor(Date.now() / 100) % 2 === 0) return; // 闪烁效果
+
+            // 绘制角色 (红裤子蓝背心)
+            ctx.fillStyle = '#f00'; // 裤子
+            ctx.fillRect(this.x - cameraX, this.y + 25, this.w, 25);
+            ctx.fillStyle = '#00f'; // 上身
+            ctx.fillRect(this.x - cameraX, this.y, this.w, 25);
+            ctx.fillStyle = '#ffccaa'; // 皮肤
+            ctx.fillRect(this.x - cameraX + 5, this.y + 5, 20, 15);
+            
+            // 头带
+            ctx.fillStyle = 'red';
+            ctx.fillRect(this.x - cameraX + 5, this.y + 5, 20, 5);
+
+            // 绘制枪
+            ctx.fillStyle = '#333';
+            let gunX = this.facingRight ? this.x - cameraX + 15 : this.x - cameraX - 10;
+            ctx.fillRect(gunX, this.y + 20, 25, 8);
+        }
+    }
+
+    class Bullet {
+        constructor(x, y, vx, vy, color = 'yellow') {
+            this.x = x;
+            this.y = y;
+            this.vx = vx;
+            this.vy = vy;
+            this.w = 8;
+            this.h = 8;
+            this.color = color;
+            this.active = true;
+        }
+
+        update() {
+            this.x += this.vx;
+            this.y += this.vy;
+            if (this.x < cameraX - 50 || this.x > cameraX + canvas.width + 50 || 
+                this.y < -50 || this.y > canvas.height + 50) {
+                this.active = false;
+            }
+        }
+
+        draw() {
+            ctx.fillStyle = this.color;
+            ctx.beginPath();
+            ctx.arc(this.x - cameraX, this.y, 4, 0, Math.PI*2);
+            ctx.fill();
+        }
+    }
+
+    class Enemy {
+        constructor(x, y) {
+            this.x = x;
+            this.y = y;
+            this.w = 30;
+            this.h = 40;
+            this.vx = -2;
+            this.hp = 1;
+            this.active = true;
+        }
+
+        update() {
+            if (!this.active) return;
+            this.x += this.vx;
+
+            // 碰到子弹
+            for (let b of bullets) {
+                if (b.active && checkRectCollide(this, {x: b.x, y:b.y, w:b.w, h:b.h})) {
+                    this.hp--;
+                    b.active = false; // 子弹消失
+                    if (this.hp <= 0) {
+                        this.die();
+                    }
+                    createExplosion(b.x, b.y, 'orange', 5);
+                }
+            }
+
+            // 碰到玩家
+            if (checkRectCollide(this, player)) {
+                player.die();
+            }
+
+            // 出屏幕消除
+            if (this.x < cameraX - 100) this.active = false;
+        }
+
+        die() {
+            this.active = false;
+            score += 100;
+            scoreEl.innerText = score;
+            createExplosion(this.x + this.w/2, this.y + this.h/2);
+            
+            // 随机掉落武器 (10%几率)
+            if (Math.random() < 0.1) {
+                items.push(new Item(this.x, this.y, 'S'));
+            }
+        }
+
+        draw() {
+            ctx.fillStyle = 'green';
+            ctx.fillRect(this.x - cameraX, this.y, this.w, this.h);
+            // 简单的动画帧模拟
+            if (Math.floor(frameCount / 10) % 2 === 0) {
+                ctx.fillStyle = '#2e8b57';
+                ctx.fillRect(this.x - cameraX + 5, this.y + 10, 20, 20);
+            }
+        }
+    }
+
+    // 飞行胶囊道具类
+    class Item {
+        constructor(x, y, type) {
+            this.x = x;
+            this.y = y;
+            this.w = 24;
+            this.h = 16;
+            this.type = type; // 'S', 'M', etc.
+            this.vx = 2; // 向右飞
+            this.vy = Math.sin(frameCount * 0.1) * 2;
+        }
+
+        update() {
+            this.x += this.vx;
+            this.y = this.y + Math.sin(frameCount * 0.1) * 1.5; // 波浪运动
+            
+            if (this.x > cameraX + canvas.width) this.active = false;
+        }
+
+        draw() {
+            // 绘制飞行的胶囊
+            ctx.fillStyle = '#ccc'; // 银色底
+            ctx.fillRect(this.x - cameraX, this.y, this.w, this.h);
+            
+            ctx.fillStyle = 'red'; // 红鹰标
+            ctx.font = 'bold 12px Arial';
+            ctx.textAlign = 'center';
+            ctx.fillText(this.type, this.x - cameraX + this.w/2, this.y + 12);
+            
+            // 边框
+            ctx.strokeStyle = 'white';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(this.x - cameraX, this.y, this.w, this.h);
+        }
+    }
+
+    // Boss类
+    class Boss {
+        constructor(x, y) {
+            this.x = x;
+            this.y = y;
+            this.w = 120;
+            this.h = 150;
+            this.maxHp = 100;
+            this.hp = this.maxHp;
+            this.angle = 0;
+            this.active = true;
+            this.state = 'idle'; 
+            this.shootCooldown = 0;
+        }
+
+        update() {
+            // 垂直漂浮运动
+            this.y += Math.sin(this.angle) * 1.5;
+            this.angle += 0.05;
+
+            // 碰撞检测
+            bullets.forEach(b => {
+                if (b.active && checkRectCollide(this, {x: b.x, y:b.y, w:b.w, h:b.h})) {
+                    this.hp--;
+                    b.active = false;
+                    createExplosion(b.x, b.y, 'white', 3);
+                    
+                    // 更新血条
+                    bossHealthBar.style.width = (this.hp / this.maxHp * 100) + '%';
+                }
+            });
+
+            // 攻击逻辑
+            if (this.shootCooldown > 0) this.shootCooldown--;
+            if (this.shootCooldown <= 0) {
+                this.shoot();
+                this.shootCooldown = 60; // 1秒发射一次
+            }
+
+            // 死亡判定
+            if (this.hp <= 0) {
+                this.die();
+            }
+
+            // 更新Boss的子弹
+            bossBullets.forEach(b => b.update());
+            bossBullets = bossBullets.filter(b => b.active);
+        }
+
+        shoot() {
+            // 发射追踪弹或瞄准弹
+            let dx = (player.x + player.w/2) - (this.x);
+            let dy = (player.y + player.h/2) - (this.y + this.h/2);
+            let dist = Math.sqrt(dx*dx + dy*dy);
+            let speed = 6;
+            
+            bossBullets.push(new BossBullet(
+                this.x, this.y + this.h/2, 
+                (dx/dist)*speed, (dy/dist)*speed
+            ));
+        }
+
+        die() {
+            this.active = false;
+            createExplosion(this.x + 60, this.y + 75, 'red', 100);
+            bossHealthContainer.style.display = 'none';
+            triggerGameOver(true); // 胜利
+        }
+
+        draw() {
+            // 绘制基地核心外观
+            let cx = this.x - cameraX;
+            
+            // 外壳
+            ctx.fillStyle = '#444';
+            ctx.fillRect(cx, this.y, this.w, this.h);
+            
+            // 核心 (像心脏一样跳动)
+            let beat = Math.abs(Math.sin(Date.now() / 200)) * 10;
+            ctx.fillStyle = `rgb(${150 + beat*10}, 0, 0)`;
+            ctx.beginPath();
+            ctx.arc(cx + this.w/2, this.y + this.h/2, 40 + beat, 0, Math.PI*2);
+            ctx.fill();
+
+            // 眼睛/弱点
+            ctx.fillStyle = '#0ff';
+            ctx.beginPath();
+            ctx.arc(cx + this.w/2, this.y + this.h/2, 15, 0, Math.PI*2);
+            ctx.fill();
+
+            // 绘制Boss子弹
+            bossBullets.forEach(b => b.draw());
+        }
+    }
+
+    class BossBullet {
+        constructor(x, y, vx, vy) {
+            this.x = x;
+            this.y = y;
+            this.vx = vx;
+            this.vy = vy;
+            this.r = 10;
+            this.active = true;
+        }
+        update() {
+            this.x += this.vx;
+            this.y += this.vy;
+            if (this.x < cameraX) this.active = false;
+            
+            // 击中玩家
+            if (checkRectCollide({x:this.x-this.r, y:this.y-this.r, w:this.r*2, h:this.r*2}, player)) {
+                player.die();
+                this.active = false;
+            }
+        }
+        draw() {
+            ctx.fillStyle = 'orange';
+            ctx.beginPath();
+            ctx.arc(this.x - cameraX, this.y, this.r, 0, Math.PI*2);
+            ctx.fill();
+        }
+    }
+
+    class Particle {
+        constructor(x, y, color) {
+            this.x = x;
+            this.y = y;
+            this.vx = (Math.random() - 0.5) * 10;
+            this.vy = (Math.random() - 0.5) * 10;
+            this.life = 1.0;
+            this.color = color;
+            this.active = true;
+        }
+        update() {
+            this.x += this.vx;
+            this.y += this.vy;
+            this.life -= 0.05;
+            if(this.life <= 0) this.active = false;
+        }
+        draw() {
+            ctx.globalAlpha = this.life;
+            ctx.fillStyle = this.color;
+            ctx.fillRect(this.x - cameraX, this.y, 6, 6);
+            ctx.globalAlpha = 1.0;
+        }
+    }
+
+    // --- 全局变量 ---
+    let player, boss;
+    let bullets = [];
+    let enemies = [];
+    let platforms = [];
+    let particles = [];
+    let items = [];
+    let bossBullets = [];
+    let floatingTexts = [];
+
+    // --- 核心功能函数 ---
+
+    function initGame() {
+        gameRunning = true;
+        gameWon = false;
+        bossActive = false;
+        score = 0;
+        cameraX = 0;
+        frameCount = 0;
+        
+        scoreEl.innerText = score;
+        livesEl.innerText = 3;
+        endScreen.style.display = 'none';
+        bossHealthContainer.style.display = 'none';
+
+        player = new Player();
+        bullets = [];
+        enemies = [];
+        platforms = [];
+        particles = [];
+        items = [];
+        bossBullets = [];
+
+        generateLevel();
+    }
+
+    function generateLevel() {
+        // 地板
+        platforms.push({x: 0, y: 400, w: 800, h: 50});
+
+        let cx = 800;
+        // 生成随机地图
+        while (cx < CONFIG.levelLength) {
+            // 随机坑洞
+            if (Math.random() < 0.2) {
+                cx += 150;
+            }
+
+            let w = 300 + Math.random() * 300;
+            let h = 50;
+            let y = 300 + Math.random() * 100;
+            if (y > 400) y = 400;
+
+            platforms.push({x: cx, y: y, w: w, h: h});
+
+            // 敌人
+            if (Math.random() > 0.4) {
+                enemies.push(new Enemy(cx + w/2, y - 40));
+            }
+
+            // 浮空平台
+            if (Math.random() > 0.5) {
+                let py = y - 120;
+                platforms.push({x: cx + 50, y: py, w: 100, h: 20});
+                // 偶尔放置武器掉落
+                if (Math.random() < 0.2) {
+                    items.push(new Item(cx + 80, py - 40, 'S'));
+                }
+            }
+
+            cx += w;
+        }
+
+        // Boss 竞技场
+        let bossArenaX = CONFIG.levelLength;
+        platforms.push({x: bossArenaX, y: 400, w: 800, h: 50});
+        // 墙壁封死后面
+        platforms.push({x: bossArenaX + 800, y: 0, w: 100, h: 600});
+
+        // 初始化Boss
+        boss = new Boss(bossArenaX + 600, 200);
+    }
+
+    function createExplosion(x, y, color='orange', count=10) {
+        for(let i=0; i<count; i++) {
+            particles.push(new Particle(x, y, color));
+        }
+    }
+
+    function createFloatingText(text, x, y) {
+        floatingTexts.push({text, x, y, life: 60});
+    }
+
+    function checkRectCollide(r1, r2) {
+        return (r1.x < r2.x + r2.w &&
+                r1.x + r1.w > r2.x &&
+                r1.y < r2.y + r2.h &&
+                r1.y + r1.h > r2.y);
+    }
+
+    function triggerGameOver(win) {
+        gameRunning = false;
+        gameWon = win;
+        endScreen.style.display = 'flex';
+        if (win) {
+            endTitle.innerText = "MISSION ACCOMPLISHED";
+            endTitle.style.color = "#0f0";
+            endSubtitle.innerText = "Final Score: " + score;
+        } else {
+            endTitle.innerText = "GAME OVER";
+            endTitle.style.color = "#f00";
+            endSubtitle.innerText = "Try Again Soldier!";
+        }
+    }
+
+    window.resetGame = function() {
+        initGame();
+    }
+
+    // --- 游戏循环 ---
+    function loop() {
+        if (gameRunning) {
+            update();
+            draw();
+        }
+        requestAnimationFrame(loop);
+    }
+
+    function update() {
+        frameCount++;
+        player.update();
+
+        // 镜头控制
+        if (!bossActive) {
+            // 普通卷轴模式
+            let targetX = player.x - 250;
+            if (targetX < 0) targetX = 0;
+            if (targetX > cameraX) cameraX = targetX; // 只能前进
+            
+            // 触发Boss战
+            if (cameraX > CONFIG.levelLength - 400) {
+                bossActive = true;
+                bossHealthContainer.style.display = 'block';
+            }
+        } else {
+            // Boss战模式：锁定镜头
+            let targetX = CONFIG.levelLength;
+            // 缓慢移动到竞技场中心
+            cameraX += (targetX - cameraX) * 0.05;
+            
+            boss.update();
+        }
+
+        bullets.forEach(b => b.update());
+        bullets = bullets.filter(b => b.active);
+
+        // 优化：只更新屏幕内的敌人
+        enemies.forEach(e => {
+            if (Math.abs(e.x - player.x) < 1000) e.update();
+        });
+        enemies = enemies.filter(e => e.active);
+
+        items.forEach(i => i.update());
+        items = items.filter(i => i.active);
+
+        particles.forEach(p => p.update());
+        particles = particles.filter(p => p.active);
+
+        floatingTexts.forEach(t => {
+            t.y -= 1;
+            t.life--;
+        });
+        floatingTexts = floatingTexts.filter(t => t.life > 0);
+    }
+
+    function draw() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        // 背景
+        // 远景山脉
+        ctx.fillStyle = '#3a5f0b';
+        ctx.beginPath();
+        ctx.moveTo(0, 450);
+        for(let i=0; i<=10; i++) {
+            ctx.lineTo(i*200 - (cameraX * 0.2 % 200), (i%2==0)? 200 : 350);
+        }
+        ctx.lineTo(canvas.width, 450);
+        ctx.fill();
+
+        // 平台绘制
+        platforms.forEach(p => {
+            if (p.x + p.w > cameraX && p.x < cameraX + canvas.width) {
+                // 土壤
+                ctx.fillStyle = CONFIG.colors.ground;
+                ctx.fillRect(p.x - cameraX, p.y, p.w, p.h);
+                // 顶部草皮/金属
+                ctx.fillStyle = bossActive ? '#555' : CONFIG.colors.grass; 
+                ctx.fillRect(p.x - cameraX, p.y, p.w, 10);
+                // 纹理细节
+                ctx.fillStyle = 'rgba(0,0,0,0.3)';
+                ctx.fillRect(p.x - cameraX, p.y + 10, p.w, 5);
+            }
+        });
+
+        // 实体绘制
+        enemies.forEach(e => {
+            if (e.x + e.w > cameraX && e.x < cameraX + canvas.width) e.draw();
+        });
+
+        items.forEach(i => i.draw());
+        if (bossActive && boss.active) boss.draw();
+        bullets.forEach(b => b.draw());
+        player.draw();
+        particles.forEach(p => p.draw());
+
+        // 浮动文字
+        ctx.fillStyle = 'white';
+        ctx.font = '20px Arial';
+        floatingTexts.forEach(t => {
+            ctx.fillText(t.text, t.x - cameraX, t.y);
+        });
+    }
+
+    // --- 键盘监听 ---
+    window.addEventListener('keydown', e => {
+        let k = e.key.toLowerCase();
+        if (k === 'a' || e.key === 'ArrowLeft') keys.left = true;
+        if (k === 'd' || e.key === 'ArrowRight') keys.right = true;
+        if (k === 'w' || e.key === 'ArrowUp') {
+            keys.up = true;
+            if (gameRunning) player.jump();
+        }
+        if (k === 's' || e.key === 'ArrowDown') keys.down = true;
+        if (k === ' ' || k === 'j') keys.shoot = true;
+    });
+
+    window.addEventListener('keyup', e => {
+        let k = e.key.toLowerCase();
+        if (k === 'a' || e.key === 'ArrowLeft') keys.left = false;
+        if (k === 'd' || e.key === 'ArrowRight') keys.right = false;
+        if (k === 'w' || e.key === 'ArrowUp') keys.up = false;
+        if (k === 's' || e.key === 'ArrowDown') keys.down = false;
+        if (k === ' ' || k === 'j') keys.shoot = false;
+    });
+
+    // 启动
+    initGame();
+    loop();
+
+</script>
+</body>
+</html>
